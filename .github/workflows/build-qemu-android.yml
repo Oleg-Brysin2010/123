@@ -1,0 +1,374 @@
+name: Build QEMU x86_64 for Android ARM64
+
+on:
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: r26d
+  API_LEVEL: 26
+  TARGET_TRIPLE: aarch64-linux-android
+  QEMU_VERSION: 8.2.7
+  GLIB_VERSION: 2.78.6
+  PIXMAN_VERSION: 0.43.4
+  PCRE2_VERSION: 10.43
+  LIBFFI_VERSION: 3.4.6
+  LIBICONV_VERSION: 1.17
+
+jobs:
+  build-qemu-arm64:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config ninja-build meson \
+            python3 python3-pip python3-venv \
+            autoconf automake libtool flex bison \
+            wget curl xz-utils zip unzip file
+
+      - name: Setup Android NDK (${{ env.NDK_VERSION }})
+        run: |
+          mkdir -p "$HOME/work/src" "$HOME/work/prefix/bin" "$HOME/work/prefix/lib/pkgconfig" "$HOME/work/prefix/include"
+          cd "$HOME/work"
+          wget -q "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q "android-ndk-${NDK_VERSION}-linux.zip"
+          rm -f "android-ndk-${NDK_VERSION}-linux.zip"
+
+          NDK_DIR="$HOME/work/android-ndk-${NDK_VERSION}"
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          PREFIX="$HOME/work/prefix"
+
+          echo "NDK_DIR=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "CC=$TOOLCHAIN/bin/${TARGET_TRIPLE}${API_LEVEL}-clang" >> "$GITHUB_ENV"
+          echo "CXX=$TOOLCHAIN/bin/${TARGET_TRIPLE}${API_LEVEL}-clang++" >> "$GITHUB_ENV"
+          echo "AR=$TOOLCHAIN/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=$TOOLCHAIN/bin/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "NM=$TOOLCHAIN/bin/llvm-nm" >> "$GITHUB_ENV"
+          echo "STRIP=$TOOLCHAIN/bin/llvm-strip" >> "$GITHUB_ENV"
+          echo "OBJCOPY=$TOOLCHAIN/bin/llvm-objcopy" >> "$GITHUB_ENV"
+          echo "READELF=$TOOLCHAIN/bin/llvm-readelf" >> "$GITHUB_ENV"
+
+      - name: Prepare isolated pkg-config, zlib.pc, proxy-libintl & Meson cross-file
+        run: |
+          # 1. Обертка pkg-config с принудительным --static и изоляцией от хоста x86_64
+          cat <<EOF > "$PREFIX/bin/pkg-config-static"
+          #!/bin/sh
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+          unset PKG_CONFIG_PATH
+          exec /usr/bin/pkg-config --static "\$@"
+          EOF
+          chmod +x "$PREFIX/bin/pkg-config-static"
+
+          # 2. Виртуальный zlib.pc для линковки со встроенным /system/lib64/libz.so Android
+          cat <<EOF > "$PREFIX/lib/pkgconfig/zlib.pc"
+          prefix=$TOOLCHAIN/sysroot/usr
+          exec_prefix=\${prefix}
+          libdir=\${prefix}/lib/aarch64-linux-android/$API_LEVEL
+          includedir=\${prefix}/include
+
+          Name: zlib
+          Description: Android system zlib
+          Version: 1.2.13
+          Libs: -lz
+          Cflags:
+          EOF
+
+          # 3. Статическая заглушка proxy-libintl (нужна GLib, отсутствует в Android Bionic)
+          cat <<'EOF' > "$PREFIX/include/libintl.h"
+          #ifndef _PROXY_LIBINTL_H
+          #define _PROXY_LIBINTL_H
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          char *gettext(const char *msgid);
+          char *dgettext(const char *domainname, const char *msgid);
+          char *dcgettext(const char *domainname, const char *msgid, int category);
+          char *ngettext(const char *msgid1, const char *msgid2, unsigned long int n);
+          char *dngettext(const char *domainname, const char *msgid1, const char *msgid2, unsigned long int n);
+          char *dcngettext(const char *domainname, const char *msgid1, const char *msgid2, unsigned long int n, int category);
+          char *textdomain(const char *domainname);
+          char *bindtextdomain(const char *domainname, const char *dirname);
+          char *bind_textdomain_codeset(const char *domainname, const char *codeset);
+          #ifdef __cplusplus
+          }
+          #endif
+          #endif
+          EOF
+
+          cat <<'EOF' > "$HOME/work/src/proxy_libintl.c"
+          #include <stddef.h>
+          #include "libintl.h"
+          char *gettext(const char *msgid) { return (char *)msgid; }
+          char *dgettext(const char *domainname, const char *msgid) { (void)domainname; return (char *)msgid; }
+          char *dcgettext(const char *domainname, const char *msgid, int category) { (void)domainname; (void)category; return (char *)msgid; }
+          char *ngettext(const char *msgid1, const char *msgid2, unsigned long int n) { return (char *)(n == 1 ? msgid1 : msgid2); }
+          char *dngettext(const char *domainname, const char *msgid1, const char *msgid2, unsigned long int n) { (void)domainname; return (char *)(n == 1 ? msgid1 : msgid2); }
+          char *dcngettext(const char *domainname, const char *msgid1, const char *msgid2, unsigned long int n, int category) { (void)domainname; (void)category; return (char *)(n == 1 ? msgid1 : msgid2); }
+          char *textdomain(const char *domainname) { return (char *)(domainname ? domainname : "messages"); }
+          char *bindtextdomain(const char *domainname, const char *dirname) { (void)domainname; return (char *)(dirname ? dirname : "/"); }
+          char *bind_textdomain_codeset(const char *domainname, const char *codeset) { (void)domainname; return (char *)(codeset ? codeset : "UTF-8"); }
+          EOF
+
+          "$CC" -O2 -fPIC -I"$PREFIX/include" -c "$HOME/work/src/proxy_libintl.c" -o "$HOME/work/src/proxy_libintl.o"
+          "$AR" rcs "$PREFIX/lib/libintl.a" "$HOME/work/src/proxy_libintl.o"
+
+          # 4. Кросс-файл Meson для GLib и Pixman
+          cat <<EOF > "$HOME/work/android-arm64-cross.txt"
+          [binaries]
+          c = '$CC'
+          cpp = '$CXX'
+          ar = '$AR'
+          strip = '$STRIP'
+          ranlib = '$RANLIB'
+          pkg-config = '$PREFIX/bin/pkg-config-static'
+
+          [built-in options]
+          c_args = ['-I$PREFIX/include', '-O2', '-fPIC']
+          cpp_args = ['-I$PREFIX/include', '-O2', '-fPIC']
+          c_link_args = ['-L$PREFIX/lib']
+          cpp_link_args = ['-L$PREFIX/lib']
+
+          [properties]
+          needs_exe_wrapper = true
+          have_c99_vsnprintf = true
+          have_c99_snprintf = true
+          have_unix98_printf = true
+          growing_stack = false
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+
+      - name: Build static libiconv, libffi & pcre2
+        run: |
+          export PATH="$TOOLCHAIN/bin:$PATH"
+          export CFLAGS="-O2 -fPIC -I$PREFIX/include"
+          export LDFLAGS="-L$PREFIX/lib"
+          export PKG_CONFIG="$PREFIX/bin/pkg-config-static"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+          unset PKG_CONFIG_PATH
+
+          cd "$HOME/work/src"
+
+          # --- libiconv ---
+          wget -q "https://ftp.gnu.org/pub/gnu/libiconv/libiconv-${LIBICONV_VERSION}.tar.gz"
+          tar -xzf "libiconv-${LIBICONV_VERSION}.tar.gz"
+          cd "libiconv-${LIBICONV_VERSION}"
+          ./configure --host="$TARGET_TRIPLE" --prefix="$PREFIX" \
+            --enable-static --disable-shared --disable-nls
+          make -j"$(nproc)" && make install
+
+          # --- libffi ---
+          cd "$HOME/work/src"
+          wget -q "https://github.com/libffi/libffi/releases/download/v${LIBFFI_VERSION}/libffi-${LIBFFI_VERSION}.tar.gz"
+          tar -xzf "libffi-${LIBFFI_VERSION}.tar.gz"
+          cd "libffi-${LIBFFI_VERSION}"
+          ./configure --host="$TARGET_TRIPLE" --prefix="$PREFIX" \
+            --enable-static --disable-shared --disable-docs
+          make -j"$(nproc)" && make install
+
+          # --- pcre2 ---
+          cd "$HOME/work/src"
+          wget -q "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${PCRE2_VERSION}/pcre2-${PCRE2_VERSION}.tar.gz"
+          tar -xzf "pcre2-${PCRE2_VERSION}.tar.gz"
+          cd "pcre2-${PCRE2_VERSION}"
+          ./configure --host="$TARGET_TRIPLE" --prefix="$PREFIX" \
+            --enable-static --disable-shared \
+            --enable-pcre2-8 --enable-unicode \
+            --disable-jit --disable-pcre2grep-jit --disable-cpp
+          make -j"$(nproc)" && make install
+
+      - name: Build static GLib (${{ env.GLIB_VERSION }}) & Pixman (${{ env.PIXMAN_VERSION }})
+        run: |
+          export PKG_CONFIG="$PREFIX/bin/pkg-config-static"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+          unset PKG_CONFIG_PATH
+
+          cd "$HOME/work/src"
+
+          # --- GLib ---
+          GLIB_MINOR="${GLIB_VERSION%.*}"
+          wget -q "https://download.gnome.org/sources/glib/${GLIB_MINOR}/glib-${GLIB_VERSION}.tar.xz"
+          tar -xf "glib-${GLIB_VERSION}.tar.xz"
+          cd "glib-${GLIB_VERSION}"
+          meson setup _build \
+            --cross-file "$HOME/work/android-arm64-cross.txt" \
+            --prefix="$PREFIX" \
+            --libdir=lib \
+            --default-library=static \
+            --buildtype=release \
+            -Diconv=external \
+            -Dlibmount=disabled \
+            -Dselinux=disabled \
+            -Dlibelf=disabled \
+            -Dxattr=false \
+            -Dnls=disabled \
+            -Dtests=false \
+            -Dinstalled_tests=false \
+            -Dman=false \
+            -Dgtk_doc=false \
+            -Dglib_debug=disabled \
+            -Dsysprof=disabled \
+            -Ddtrace=false \
+            -Dsystemtap=false
+          ninja -C _build -j"$(nproc)"
+          ninja -C _build install
+
+          # --- Pixman ---
+          cd "$HOME/work/src"
+          wget -q "https://www.cairographics.org/releases/pixman-${PIXMAN_VERSION}.tar.gz"
+          tar -xzf "pixman-${PIXMAN_VERSION}.tar.gz"
+          cd "pixman-${PIXMAN_VERSION}"
+          meson setup _build \
+            --cross-file "$HOME/work/android-arm64-cross.txt" \
+            --prefix="$PREFIX" \
+            --libdir=lib \
+            --default-library=static \
+            --buildtype=release \
+            -Dtests=disabled \
+            -Ddemos=disabled \
+            -Dgtk=disabled \
+            -Dlibpng=disabled \
+            -Dopenmp=disabled \
+            -Darm-simd=disabled \
+            -Dneon=disabled \
+            -Da64-neon=enabled \
+            -Dloongson-mmi=disabled \
+            -Dmmx=disabled \
+            -Dsse2=disabled \
+            -Dssse3=disabled \
+            -Dvmx=disabled \
+            -Dmips-dspr2=disabled
+          ninja -C _build -j"$(nproc)"
+          ninja -C _build install
+
+      - name: Build QEMU ${{ env.QEMU_VERSION }} (x86_64-softmmu for Android ARM64)
+        run: |
+          export PATH="$TOOLCHAIN/bin:$PATH"
+          export PKG_CONFIG="$PREFIX/bin/pkg-config-static"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+          unset PKG_CONFIG_PATH
+
+          cd "$HOME/work/src"
+          wget -q "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz"
+          tar -xf "qemu-${QEMU_VERSION}.tar.xz"
+          cd "qemu-${QEMU_VERSION}"
+
+          mkdir -p build && cd build
+          ../configure \
+            --target-list=x86_64-softmmu \
+            --cpu=aarch64 \
+            --cc="$CC" \
+            --cxx="$CXX" \
+            --host-cc=gcc \
+            --ar="$AR" \
+            --ranlib="$RANLIB" \
+            --nm="$NM" \
+            --objcopy="$OBJCOPY" \
+            --strip="$STRIP" \
+            --pkg-config="$PREFIX/bin/pkg-config-static" \
+            --extra-cflags="-I$PREFIX/include -O2 -fPIE" \
+            --extra-ldflags="-L$PREFIX/lib -pie" \
+            --enable-pie \
+            --enable-tcg \
+            --enable-vnc \
+            --disable-vnc-sasl \
+            --disable-vnc-jpeg \
+            --disable-sdl \
+            --disable-gtk \
+            --disable-curses \
+            --disable-opengl \
+            --disable-virglrenderer \
+            --disable-spice \
+            --disable-dbus-display \
+            --disable-guest-agent \
+            --disable-tools \
+            --disable-docs \
+            --disable-werror \
+            --disable-kvm \
+            --disable-xen \
+            --disable-vhost-net \
+            --disable-vhost-user \
+            --disable-vhost-crypto \
+            --disable-vhost-vdpa \
+            --disable-linux-io-uring \
+            --disable-virtfs \
+            --disable-fdt \
+            --disable-capstone \
+            --disable-slirp \
+            --disable-slirp-smbd \
+            --disable-vde \
+            --disable-netmap \
+            --disable-libusb \
+            --disable-usb-redir \
+            --disable-smartcard \
+            --disable-brlapi \
+            --disable-curl \
+            --disable-libssh \
+            --disable-rbd \
+            --disable-glusterfs \
+            --disable-libiscsi \
+            --disable-libnfs \
+            --disable-seccomp \
+            --disable-cap-ng \
+            --disable-attr \
+            --disable-numa \
+            --disable-lzo \
+            --disable-snappy \
+            --disable-bzip2 \
+            --disable-zstd \
+            --disable-gio \
+            --disable-alsa \
+            --disable-oss \
+            --disable-pa \
+            --disable-pipewire \
+            --disable-jack \
+            --disable-sndio \
+            --audio-drv-list=""
+
+          ninja -j"$(nproc)" qemu-system-x86_64
+
+      - name: Package libqemu_x86_64.so, ROMs & verify Android ELF dependencies
+        run: |
+          OUT="$HOME/work/output"
+          mkdir -p "$OUT/jniLibs/arm64-v8a" "$OUT/assets/qemu"
+
+          cp "$HOME/work/src/qemu-${QEMU_VERSION}/build/qemu-system-x86_64" \
+             "$OUT/jniLibs/arm64-v8a/libqemu_x86_64.so"
+          "$STRIP" --strip-unneeded "$OUT/jniLibs/arm64-v8a/libqemu_x86_64.so"
+
+          # Копируем только нужные x86 PC BIOS/VGA ROM-файлы (без тяжелых прошивок s390x/ppc/riscv)
+          ROM_SRC="$HOME/work/src/qemu-${QEMU_VERSION}/pc-bios"
+          for f in \
+            bios-256k.bin bios.bin bios-microvm.bin \
+            vgabios-stdvga.bin vgabios-cirrus.bin vgabios-vmware.bin vgabios-bochs-display.bin vgabios.bin \
+            kvmvapic.bin linuxboot_dma.bin multiboot_dma.bin pvh.bin \
+            efi-e1000.rom efi-rtl8139.rom efi-virtio.rom pxe-e1000.rom \
+            edk2-licenses.txt; do
+            [ -f "$ROM_SRC/$f" ] && cp "$ROM_SRC/$f" "$OUT/assets/qemu/"
+          done
+          [ -d "$ROM_SRC/keymaps" ] && cp -r "$ROM_SRC/keymaps" "$OUT/assets/qemu/"
+
+          echo "=== BINARY INFO ==="
+          file "$OUT/jniLibs/arm64-v8a/libqemu_x86_64.so"
+          ls -lh "$OUT/jniLibs/arm64-v8a/libqemu_x86_64.so"
+
+          echo "=== DYNAMIC DEPENDENCIES (MUST BE ANDROID SYSTEM LIBS ONLY) ==="
+          "$READELF" -d "$OUT/jniLibs/arm64-v8a/libqemu_x86_64.so" | grep NEEDED
+
+          echo "=== PACKAGED ROMS ==="
+          ls -lh "$OUT/assets/qemu/"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-android-arm64
+          path: ~/work/output
+          retention-days: 14
