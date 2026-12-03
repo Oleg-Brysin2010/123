@@ -46,6 +46,7 @@ jobs:
           echo "CC=$TOOLCHAIN/bin/${TARGET_TRIPLE}${API_LEVEL}-clang" >> "$GITHUB_ENV"
           echo "CXX=$TOOLCHAIN/bin/${TARGET_TRIPLE}${API_LEVEL}-clang++" >> "$GITHUB_ENV"
           echo "AR=$TOOLCHAIN/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "LD=$TOOLCHAIN/bin/ld.lld" >> "$GITHUB_ENV"
           echo "RANLIB=$TOOLCHAIN/bin/llvm-ranlib" >> "$GITHUB_ENV"
           echo "NM=$TOOLCHAIN/bin/llvm-nm" >> "$GITHUB_ENV"
           echo "STRIP=$TOOLCHAIN/bin/llvm-strip" >> "$GITHUB_ENV"
@@ -77,7 +78,7 @@ jobs:
           Cflags:
           EOF
 
-          # 3. Статическая заглушка proxy-libintl с атрибутами format_arg для Clang -Werror=format=2
+          # 3. Статическая заглушка proxy-libintl с атрибутами format_arg для Clang
           cat <<'EOF' > "$PREFIX/include/libintl.h"
           #ifndef _PROXY_LIBINTL_H
           #define _PROXY_LIBINTL_H
@@ -273,15 +274,10 @@ jobs:
             --cc="$CC" \
             --cxx="$CXX" \
             --host-cc=gcc \
-            --ar="$AR" \
-            --ranlib="$RANLIB" \
-            --nm="$NM" \
-            --objcopy="$OBJCOPY" \
-            --strip="$STRIP" \
             --meson=/usr/bin/meson \
             --pkg-config="$PREFIX/bin/pkg-config-static" \
-            --extra-cflags="-I$PREFIX/include -O2 -fPIE" \
-            --extra-ldflags="-L$PREFIX/lib -pie -liconv -lintl" \
+            --extra-cflags="-I$PREFIX/include -O2" \
+            --extra-ldflags="-L$PREFIX/lib -liconv -lintl" \
             --enable-pie \
             --enable-tcg \
             --enable-vnc \
@@ -298,6 +294,7 @@ jobs:
             --disable-tools \
             --disable-docs \
             --disable-werror \
+            --disable-plugins \
             --disable-kvm \
             --disable-xen \
             --disable-vhost-net \
@@ -309,7 +306,6 @@ jobs:
             --disable-fdt \
             --disable-capstone \
             --disable-slirp \
-            --disable-slirp-smbd \
             --disable-vde \
             --disable-netmap \
             --disable-libusb \
@@ -330,14 +326,7 @@ jobs:
             --disable-snappy \
             --disable-bzip2 \
             --disable-zstd \
-            --disable-gio \
-            --disable-alsa \
-            --disable-oss \
-            --disable-pa \
-            --disable-pipewire \
-            --disable-jack \
-            --disable-sndio \
-            --audio-drv-list="" || (tail -n 80 meson-logs/meson-log.txt; exit 1)
+            --audio-drv-list="" || (test -f meson-logs/meson-log.txt && tail -n 80 meson-logs/meson-log.txt; exit 1)
 
           ninja -j"$(nproc)" qemu-system-x86_64
 
