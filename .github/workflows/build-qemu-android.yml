@@ -64,6 +64,15 @@ jobs:
           EOF
           chmod +x "$PREFIX/bin/pkg-config-static"
 
+          # Символические ссылки под --cross-prefix=aarch64-linux-android- для QEMU configure
+          ln -sf "$AR"      "$PREFIX/bin/${TARGET_TRIPLE}-ar"
+          ln -sf "$RANLIB"  "$PREFIX/bin/${TARGET_TRIPLE}-ranlib"
+          ln -sf "$NM"      "$PREFIX/bin/${TARGET_TRIPLE}-nm"
+          ln -sf "$OBJCOPY" "$PREFIX/bin/${TARGET_TRIPLE}-objcopy"
+          ln -sf "$STRIP"   "$PREFIX/bin/${TARGET_TRIPLE}-strip"
+          ln -sf "$LD"      "$PREFIX/bin/${TARGET_TRIPLE}-ld"
+          ln -sf "$PREFIX/bin/pkg-config-static" "$PREFIX/bin/${TARGET_TRIPLE}-pkg-config"
+
           # 2. Виртуальный zlib.pc для линковки со встроенным /system/lib64/libz.so Android
           cat <<EOF > "$PREFIX/lib/pkgconfig/zlib.pc"
           prefix=$TOOLCHAIN/sysroot/usr
@@ -154,7 +163,7 @@ jobs:
 
       - name: Build static libiconv, libffi & pcre2
         run: |
-          export PATH="$TOOLCHAIN/bin:$PATH"
+          export PATH="$PREFIX/bin:$TOOLCHAIN/bin:$PATH"
           export CFLAGS="-O2 -fPIC -I$PREFIX/include"
           export LDFLAGS="-L$PREFIX/lib"
           export PKG_CONFIG="$PREFIX/bin/pkg-config-static"
@@ -256,7 +265,7 @@ jobs:
 
       - name: Build QEMU ${{ env.QEMU_VERSION }} (x86_64-softmmu for Android ARM64)
         run: |
-          export PATH="$TOOLCHAIN/bin:$PATH"
+          export PATH="$PREFIX/bin:$TOOLCHAIN/bin:$PATH"
           export PKG_CONFIG="$PREFIX/bin/pkg-config-static"
           export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
           unset PKG_CONFIG_PATH
@@ -274,7 +283,6 @@ jobs:
             --cc="$CC" \
             --cxx="$CXX" \
             --host-cc=gcc \
-            --meson=/usr/bin/meson \
             --pkg-config="$PREFIX/bin/pkg-config-static" \
             --extra-cflags="-I$PREFIX/include -O2" \
             --extra-ldflags="-L$PREFIX/lib -liconv -lintl" \
@@ -326,7 +334,7 @@ jobs:
             --disable-snappy \
             --disable-bzip2 \
             --disable-zstd \
-            --audio-drv-list="" || (test -f meson-logs/meson-log.txt && tail -n 80 meson-logs/meson-log.txt; exit 1)
+            --audio-drv-list="" || (test -f config.log && tail -n 60 config.log; test -f meson-logs/meson-log.txt && tail -n 80 meson-logs/meson-log.txt; exit 1)
 
           ninja -j"$(nproc)" qemu-system-x86_64
 
