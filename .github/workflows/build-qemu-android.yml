@@ -288,6 +288,7 @@ jobs:
             --enable-pie \
             --enable-tcg \
             --enable-vnc \
+            --enable-fdt=internal \
             --disable-vnc-sasl \
             --disable-vnc-jpeg \
             --disable-sdl \
@@ -303,7 +304,6 @@ jobs:
             --disable-xen \
             --disable-linux-io-uring \
             --disable-virtfs \
-            --disable-fdt \
             --disable-capstone \
             --disable-slirp \
             --disable-seccomp \
