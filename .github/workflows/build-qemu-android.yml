@@ -275,6 +275,32 @@ jobs:
           tar -xf "qemu-${QEMU_VERSION}.tar.xz"
           cd "qemu-${QEMU_VERSION}"
 
+          # Защита от конфликта virtio_ring.h с системными заголовками Android NDK
+          for hdr in \
+            subprojects/libvhost-user/standard-headers/linux/virtio_ring.h \
+            include/standard-headers/linux/virtio_ring.h; do
+            if [ -f "$hdr" ]; then
+              sed -i 's/#ifndef _LINUX_VIRTIO_RING_H/#if !defined(_LINUX_VIRTIO_RING_H) \&\& !defined(_UAPI_LINUX_VIRTIO_RING_H)/' "$hdr"
+            fi
+          done
+
+          # Безопасно отключаем ненужные на Android vhost/vduse модули (только поддерживаемые опции)
+          HELP_TEXT="$(./configure --help)"
+          EXTRA_DISABLE=()
+          for feat in \
+            vhost-user \
+            vhost-user-blk-server \
+            vduse-blk-export \
+            vhost-kernel \
+            vhost-net \
+            vhost-vdpa \
+            vhost-crypto; do
+            if printf '%s\n' "$HELP_TEXT" | grep -Eq "(^|[[:space:]])(--disable-)?${feat}([[:space:]]|$)"; then
+              EXTRA_DISABLE+=("--disable-${feat}")
+            fi
+          done
+          echo "Auto-disabled Linux-only features: ${EXTRA_DISABLE[*]}"
+
           mkdir -p build && cd build
           ../configure \
             --target-list=x86_64-softmmu \
@@ -307,6 +333,7 @@ jobs:
             --disable-capstone \
             --disable-slirp \
             --disable-seccomp \
+            "${EXTRA_DISABLE[@]}" \
             --audio-drv-list="" || (test -f config.log && tail -n 60 config.log; test -f meson-logs/meson-log.txt && tail -n 80 meson-logs/meson-log.txt; exit 1)
 
           ninja -j"$(nproc)" qemu-system-x86_64
